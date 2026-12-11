@@ -43,6 +43,9 @@ from telegram.ext import (
 TOKEN_ENV = "TELEGRAM_BOT_TOKEN"
 DB_PATH = os.environ.get("BOT_DB_PATH", "progress.db")
 
+# حساب المطور على تيليجرام — غيّر اليوزرنيم من هنا وبس لو اتغير
+DEVELOPER_USERNAME = "MOHAB_EL_JOKER"
+
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
@@ -430,6 +433,14 @@ def main_menu() -> InlineKeyboardMarkup:
     ]
     rows.append([InlineKeyboardButton("🎯 التحديات العملية", callback_data="menu:challenges")])
     rows.append([InlineKeyboardButton("📊 تقدمي", callback_data="menu:progress")])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                "👨‍💻 المطور",
+                url=f"https://t.me/{DEVELOPER_USERNAME.lstrip('@')}",
+            )
+        ]
+    )
     return InlineKeyboardMarkup(rows)
 
 
