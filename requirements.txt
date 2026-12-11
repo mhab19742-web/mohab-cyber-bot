@@ -1,5 +1,1 @@
-
-flask
-gunicorn
-groq
-requests
+python-telegram-bot==22.8
