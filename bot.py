@@ -856,15 +856,51 @@ def mark_course_opened(user_id: int, course_id: str) -> bool:
 
 
 def has_course_access(user_id: int, course_id: str) -> bool:
-    """الكورس المجاني مفتوح للكل. غيره بيتفتح لو اتسجل إنه اتفتح قبل كده."""
+    """الكورس المجاني مفتوح للكل. أي كورس تاني بيتفتح لما المطور يفتحه للطالب ده لوحده."""
     if course_id == FREE_COURSE_ID:
         return True
     with db() as conn:
         row = conn.execute(
-            "SELECT 1 FROM courses_opened WHERE user_id = ? AND course_id = ?",
+            "SELECT 1 FROM course_grants WHERE user_id = ? AND course_id = ?",
             (user_id, course_id),
         ).fetchone()
     return row is not None
+
+
+def grant_course(user_id: int, course_id: str, granted_by: int | None = None) -> bool:
+    """يفتح كورس لطالب واحد بس. بيرجع True لو دي أول مرة."""
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO course_grants (user_id, course_id, granted_by) "
+            "VALUES (?, ?, ?)",
+            (user_id, course_id, granted_by),
+        )
+        return cur.rowcount > 0
+
+
+def revoke_course(user_id: int, course_id: str) -> bool:
+    """يقفل كورس كان مفتوح لطالب. بيرجع True لو كان مفتوح فعلًا."""
+    with db() as conn:
+        cur = conn.execute(
+            "DELETE FROM course_grants WHERE user_id = ? AND course_id = ?",
+            (user_id, course_id),
+        )
+        return cur.rowcount > 0
+
+
+def granted_courses(user_id: int) -> list[str]:
+    """الكورسات اللي المطور فتحها للطالب ده، مرتبة برقم الكورس."""
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT course_id FROM course_grants WHERE user_id = ?", (user_id,)
+        ).fetchall()
+    ids = [r["course_id"] for r in rows if r["course_id"] in COURSES]
+    return sorted(ids, key=lambda cid: COURSES[cid]["num"])
+
+
+def course_has_content(course_id: str) -> bool:
+    """هل الكورس ده محتواه متكتب فعلًا ولا لسه عنوان بس؟"""
+    return bool(COURSES.get(course_id, {}).get("sections"))
 
 
 def course_list_text() -> str:
@@ -922,6 +958,15 @@ async def start_course(update: Update, user_id: int, course_id: str) -> None:
         )
         return
 
+    if not course_has_content(course_id):
+        await update.effective_message.reply_text(
+            f"🎬 {course['title']}\n\n"
+            "الكورس ده لسه بيتجهز ومحتواه مش جاهز في البوت دلوقتي. "
+            "هيوصلك أول ما يبقى جاهز — كلم المطور لو مستعجل.",
+            reply_markup=developer_menu(),
+        )
+        return
+
     mark_course_opened(user_id, course_id)
     STATE[user_id] = {"kind": "course", "course": course_id, "s": 0}
     await update.effective_message.reply_text(
@@ -939,9 +984,14 @@ async def finish_course(update: Update, user_id: int) -> None:
     if not course_id:
         return
     course = COURSES[course_id]
+    closing = (
+        "ده الكورس المجاني. لو عايز كورس تاني، كلم المطور من الزرار اللي تحت."
+        if course_id == FREE_COURSE_ID
+        else "لو عايز كورس تاني، كلم المطور من الزرار اللي تحت."
+    )
     await update.effective_message.reply_text(
         f"خلصت «{course['title']}» 🎉\n\n"
-        "ده الكورس المجاني. لو عايز كورس تاني، كلم المطور من الزرار اللي تحت.",
+        f"{closing}",
         reply_markup=InlineKeyboardMarkup(
             [
                 [InlineKeyboardButton("👨‍💻 المطور", url=developer_url())],
@@ -1039,6 +1089,19 @@ def init_db() -> None:
                 user_id   INTEGER NOT NULL,
                 course_id TEXT    NOT NULL,
                 opened_at TEXT    NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (user_id, course_id)
+            )
+            """
+        )
+
+        # كورس مفتوح لطالب واحد بعينه بأمر من المطور. مفيش صف هنا = الكورس مقفول عليه.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS course_grants (
+                user_id    INTEGER NOT NULL,
+                course_id  TEXT    NOT NULL,
+                granted_by INTEGER,
+                granted_at TEXT    NOT NULL DEFAULT (datetime('now')),
                 PRIMARY KEY (user_id, course_id)
             )
             """
@@ -1181,6 +1244,65 @@ def progress_text(user_id: int) -> str:
 
 
 # ---------------------------------------------------------------------------
+# صلاحيات المطور
+# ---------------------------------------------------------------------------
+
+NOT_OWNER_TEXT = "الأمر ده للمطور بس 👨‍💻"
+
+
+def is_owner(user: Any) -> bool:
+    """المطور بس: حساب التيليجرام اللي اسم المستخدم بتاعه = DEVELOPER_USERNAME."""
+    username = ((getattr(user, "username", "") or "")).strip().lstrip("@").lower()
+    return bool(username) and username == DEVELOPER_USERNAME.strip().lstrip("@").lower()
+
+
+def parse_user_id(raw: str) -> int | None:
+    """يحوّل رقم المستخدم اللي المطور كتبه لعدد. بيرجع None لو مش رقم."""
+    text = (raw or "").strip().lstrip("@")
+    if not text.isdigit():
+        return None
+    value = int(text)
+    return value if value > 0 else None
+
+
+def parse_course_number(raw: str) -> str | None:
+    """يحوّل رقم الكورس اللي المطور كتبه لمعرّف الكورس. بيرجع None لو مش موجود."""
+    text = (raw or "").strip()
+    if not text.isdigit():
+        return None
+    num = int(text)
+    for cid, course in COURSES.items():
+        if course["num"] == num:
+            return cid
+    return None
+
+
+def course_numbers_text() -> str:
+    return "، ".join(str(course["num"]) for course in COURSES.values())
+
+
+def find_user(user_id: int) -> sqlite3.Row | None:
+    """يجيب صف الطالب من قاعدة البيانات. None معناها الرقم ده عمره ما استخدم البوت."""
+    with db() as conn:
+        return conn.execute(
+            "SELECT user_id, username, first_name FROM users WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+
+
+def display_name(row: sqlite3.Row) -> str:
+    name = (row["first_name"] or "").strip()
+    username = (row["username"] or "").strip().lstrip("@")
+    if name and username:
+        return f"{name} (@{username})"
+    if name:
+        return name
+    if username:
+        return f"@{username}"
+    return "الطالب"
+
+
+# ---------------------------------------------------------------------------
 # الأوامر
 # ---------------------------------------------------------------------------
 
@@ -1201,19 +1323,202 @@ async def cmd_progress(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    lines = [
+        "الأوامر:",
+        "/start — القائمة الرئيسية",
+        "/progress — نقطك والدروس اللي خلصتها",
+        "/id — رقمك في تيليجرام",
+        "/help — المساعدة",
+    ]
+    if is_owner(update.effective_user):
+        lines += [
+            "",
+            "أوامر المطور:",
+            "/open رقم_المستخدم رقم_الكورس — يفتح كورس لطالب واحد",
+            "/close رقم_المستخدم رقم_الكورس — يقفل الكورس تاني",
+            "/opened رقم_المستخدم — الكورسات المفتوحة للطالب",
+        ]
+    lines += ["", "اختار درس أو تحدي من القائمة، والبوت هيمشي معاك خطوة خطوة."]
     await update.effective_message.reply_text(
-        "الأوامر:\n"
-        "/start — القائمة الرئيسية\n"
-        "/progress — نقطك والدروس اللي خلصتها\n"
-        "/help — المساعدة\n\n"
-        "اختار درس أو تحدي من القائمة، والبوت هيمشي معاك خطوة خطوة.",
-        reply_markup=main_menu(),
+        "\n".join(lines), reply_markup=main_menu()
     )
 
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     STATE.pop(update.effective_user.id, None)
     await update.effective_message.reply_text("تمام، وقفنا.", reply_markup=main_menu())
+
+
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    ensure_user(user.id, user.username or "", user.first_name or "")
+    await update.effective_message.reply_text(
+        f"🆔 رقمك في تيليجرام: {user.id}\n\n"
+        "ابعت الرقم ده للمطور لو محتاج يفتحلك كورس."
+    )
+
+
+async def cmd_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """يفتح كورس واحد لطالب واحد. للمطور بس."""
+    if not is_owner(update.effective_user):
+        await update.effective_message.reply_text(NOT_OWNER_TEXT)
+        return
+
+    args = context.args or []
+    if len(args) != 2:
+        await update.effective_message.reply_text(
+            "الشكل الصح: /open رقم_المستخدم رقم_الكورس — مثال: /open 123456789 2"
+        )
+        return
+
+    target_id = parse_user_id(args[0])
+    if target_id is None:
+        await update.effective_message.reply_text(
+            "رقم المستخدم لازم يكون أرقام بس زي 123456789. الطالب يبعتهولك لما يكتب /id."
+        )
+        return
+
+    course_id = parse_course_number(args[1])
+    if course_id is None:
+        await update.effective_message.reply_text(
+            f"رقم الكورس لازم يكون واحد من: {course_numbers_text()}."
+        )
+        return
+
+    course = COURSES[course_id]
+    if course_id == FREE_COURSE_ID:
+        await update.effective_message.reply_text(
+            f"كورس {course['num']} «{course['title']}» مجاني وأصلًا مفتوح للكل، "
+            "مش محتاج تفتحه."
+        )
+        return
+
+    target = find_user(target_id)
+    if target is None:
+        await update.effective_message.reply_text(
+            f"مفيش طالب بالرقم {target_id} استخدم البوت قبل كده. "
+            "خليه يبعت /start الأول وبعدها /id."
+        )
+        return
+
+    created = grant_course(target_id, course_id, update.effective_user.id)
+    who = display_name(target)
+    if created:
+        text = (
+            f"تم ✅ كورس {course['num']} «{course['title']}» بقى مفتوح "
+            f"لـ {who} ({target_id}) لوحده، وباقي الكورسات لسه مقفولة عليه."
+        )
+    else:
+        text = (
+            f"كورس {course['num']} «{course['title']}» مفتوح أصلًا "
+            f"لـ {who} ({target_id})."
+        )
+    if not course_has_content(course_id):
+        text += (
+            "\n\nخد بالك: محتوى الكورس ده لسه مش متكتب في البوت، "
+            "فالطالب هيلاقي رسالة إنه بيتجهز لحد ما يتكتب."
+        )
+    await update.effective_message.reply_text(text)
+
+
+async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """يقفل كورس كان مفتوح لطالب واحد. للمطور بس."""
+    if not is_owner(update.effective_user):
+        await update.effective_message.reply_text(NOT_OWNER_TEXT)
+        return
+
+    args = context.args or []
+    if len(args) != 2:
+        await update.effective_message.reply_text(
+            "الشكل الصح: /close رقم_المستخدم رقم_الكورس — مثال: /close 123456789 2"
+        )
+        return
+
+    target_id = parse_user_id(args[0])
+    if target_id is None:
+        await update.effective_message.reply_text(
+            "رقم المستخدم لازم يكون أرقام بس زي 123456789."
+        )
+        return
+
+    course_id = parse_course_number(args[1])
+    if course_id is None:
+        await update.effective_message.reply_text(
+            f"رقم الكورس لازم يكون واحد من: {course_numbers_text()}."
+        )
+        return
+
+    course = COURSES[course_id]
+    if course_id == FREE_COURSE_ID:
+        await update.effective_message.reply_text(
+            f"كورس {course['num']} «{course['title']}» مجاني ومفتوح للكل، مينفعش يتقفل."
+        )
+        return
+
+    target = find_user(target_id)
+    if target is None:
+        await update.effective_message.reply_text(
+            f"مفيش طالب بالرقم {target_id} استخدم البوت قبل كده."
+        )
+        return
+
+    who = display_name(target)
+    if revoke_course(target_id, course_id):
+        text = (
+            f"تم ✅ قفلت كورس {course['num']} «{course['title']}» "
+            f"عن {who} ({target_id}). رجع زي باقي الطلبة."
+        )
+    else:
+        text = (
+            f"كورس {course['num']} «{course['title']}» مكانش مفتوح "
+            f"لـ {who} ({target_id}) أصلًا."
+        )
+    await update.effective_message.reply_text(text)
+
+
+async def cmd_opened(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """يعرض الكورسات المفتوحة لطالب واحد. للمطور بس."""
+    if not is_owner(update.effective_user):
+        await update.effective_message.reply_text(NOT_OWNER_TEXT)
+        return
+
+    args = context.args or []
+    if len(args) != 1:
+        await update.effective_message.reply_text(
+            "الشكل الصح: /opened رقم_المستخدم — مثال: /opened 123456789"
+        )
+        return
+
+    target_id = parse_user_id(args[0])
+    if target_id is None:
+        await update.effective_message.reply_text(
+            "رقم المستخدم لازم يكون أرقام بس زي 123456789."
+        )
+        return
+
+    target = find_user(target_id)
+    if target is None:
+        await update.effective_message.reply_text(
+            f"مفيش طالب بالرقم {target_id} استخدم البوت قبل كده."
+        )
+        return
+
+    who = display_name(target)
+    free_num = COURSES[FREE_COURSE_ID]["num"]
+    ids = granted_courses(target_id)
+    if not ids:
+        await update.effective_message.reply_text(
+            f"مفيش كورسات مفتوحة لـ {who} ({target_id}) غير الكورس المجاني ({free_num})."
+        )
+        return
+
+    lines = [f"📋 كورسات {who} ({target_id}) المفتوحة:"]
+    for cid in ids:
+        course = COURSES[cid]
+        lines.append(f"• {course['num']}. {course['title']}")
+    lines.append("")
+    lines.append(f"الكورس {free_num} مجاني وأصلًا مفتوح للكل.")
+    await update.effective_message.reply_text("\n".join(lines))
 
 
 # ---------------------------------------------------------------------------
@@ -1548,6 +1853,10 @@ def build_app(token: str) -> Application:
     app.add_handler(CommandHandler("progress", cmd_progress))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("open", cmd_open))
+    app.add_handler(CommandHandler("close", cmd_close))
+    app.add_handler(CommandHandler("opened", cmd_opened))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
