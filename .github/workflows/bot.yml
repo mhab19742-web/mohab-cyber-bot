@@ -8,8 +8,8 @@ on:
     - cron: "*/30 * * * *"
 
 concurrency:
-  group: telegram-bot
-  cancel-in-progress: false
+ cancel-in-progress: false  group: telegram-bot
+  
 
 jobs:
   run:
