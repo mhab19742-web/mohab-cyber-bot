@@ -20,6 +20,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: timeout 21000 python bot.py || [ $? -eq 124 ]
+      - run: timeout 21000 python bot.py.txt || [ $? -eq 124 ]
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
